@@ -1,0 +1,313 @@
+
+clear; clc;
+parallel.gpu.enableCUDAForwardCompatibility(true);
+addpath('models');
+addpath('utils');
+load('TB_MIONet_weights');   % 包含 net_branch1, net_branch2, net_trunk, bias 等
+
+for kk = 1:40
+    kk
+    % 循环生成每个案例
+    if kk<20
+    mm1.p1 = kk*0.1;
+    else
+        mm1.p1 = 2 + (kk-20)*0.3;
+    end
+    mm1.p2 = 7; %束宽
+    mm1.p3 = 4; %风速
+    mm1.p4 = 6; %传输距离
+    mm1.p5 = 3; %吸收
+    mm1.p0 = 1; %高斯 
+
+    % load('par_data.mat');       % 包含 mean_labels, std_labels, mean_N, std_N, mean_beta, std_beta 等
+    
+    % 预测参数
+    P0 = mm1.p1*1e3;         % 激光功率 [W]
+    Px(kk) = P0;
+    w0 = mm1.p2*1e-2;        % 束腰半径 (强度1/e半径) [m]
+    L = 8;                   % 横向范围倍数 (无量纲，实际半宽 = L * w0)
+    NN = 256;                % 网格点数 (偶数)
+    v = mm1.p3;              % 横向风速 [m/s] (沿x方向)
+    Lambda = 1.064e-6;       % 波长 [m]
+    alpha_abs = mm1.p5*1e-5; % 吸收系数 [m^-1]
+    z0 = mm1.p4*1e3;         % 传输距离 (靶面距离) [m]
+    f = z0;                  % 透镜焦距 (聚焦在靶面) [m]
+    time_factor = 1.5;       % 仿真总时间 = time_factor * (w0/v) [s]
+    nout = 100;              % 相位屏数量
+    % 大气常数
+    n0 = 1.000313; gamma = 1.4; rho0 = 1.3025; cp = 1006; cs = 340;
+    
+    %% ====================== 参数结构体 (与原始代码一致) ======================
+    p = struct();
+    p.W = P0;               % 功率 [W]
+    p.a = w0;               % 束腰半径 [m]
+    p.L = L;                % 横向范围倍数
+    p.NN = NN;              % 网格点数
+    p.cp = cp; p.cs = cs; p.Gamma = gamma; p.n0 = n0; p.p0 = rho0;
+    I0 = p.W / (pi * p.a^2);        % 峰值光强 [W/m^2]
+    % 时间步长 (原始代码固定值)
+    p.dt = 0.0002;          % [s]
+    p.time = time_factor * (p.a / v);
+    p.nt = round(p.time / p.dt);
+    dtao = time_factor/p.nt;
+    p.ep1 = 1; p.ep2 = 1;
+    p.z0 = z0;                  % 传输距离 [m]
+    p.zf = f;                   % 透镜焦距 [m]
+    p.nout = nout;
+    p.dz5 = p.z0 / p.nout;      % 每屏厚度 [m]
+    p.Lambda = Lambda;          % 波长 [m]
+    p.Alpha0 = alpha_abs;       % 消光系数 [m^-1]
+    p.Alpha1 = alpha_abs;       % 吸收系数 [m^-1]
+    p.k = 2*pi / p.Lambda;      % 波数 [rad/m]
+
+    % 流体力学参数
+    p.cs = p.cs / p.n0;
+    p.c = (p.Gamma - 1) / p.cs^2;
+    p.Nf = @(dz) (p.k * p.a^2 / dz);          % 菲涅尔数
+    p.d_Tau = p.dt * p.cs / p.a;              % 无量纲时间步长
+    p.d_Tau2 = p.d_Tau;
+    p.Nd = p.k * p.dz5 * (p.n0 - 1) * ((p.Alpha1 * (p.Gamma - 1) * p.a * p.W) / (p.p0 * p.cs^3 * pi * p.a^2));
+    p.v = v;
+
+    % 网格步长 (无量纲)
+    p.dx = p.L / p.NN;      % 无量纲网格间距
+    p.m0 = fix(v * p.dt / (p.dx * p.a));      % 风移动的格子数
+    p.f0 = p.m0 + 1 - (v * p.dt) / (p.dx * p.a);
+
+    % 无量纲网格坐标 (范围 -L/2 到 L/2)
+    xi = (-p.NN/2 : p.NN/2 - 1) * p.dx;
+    eta = xi;
+    [XI, ETA] = meshgrid(xi, eta);
+    p.xi = XI; p.eta = ETA;
+
+    % 频率网格 (用于角谱法传递函数)
+    mN2 = -p.NN/2 : p.NN/2 - 1;
+    nN2 = -p.NN/2 : p.NN/2 - 1;
+    p.dom = @(m) m + p.NN/2;
+    p.dom2 = @(m) m - p.NN/2;
+    m1 = [p.dom(1:p.NN/2) p.dom2(p.NN/2+1:1:p.NN)];
+    n1 = [p.dom(1:p.NN/2) p.dom2(p.NN/2+1:1:p.NN)];
+    p.m2 = mN2' * ones(1, length(nN2));
+    p.n2 = ones(length(mN2), 1) * nN2;
+    p.ii = 1:p.NN;
+    p.jj = 1:p.NN;
+    p.ii2 = p.ii' * ones(1, length(p.jj));
+    p.jj2 = ones(length(p.ii), 1) * p.jj;
+    %% ====================== 初始光场 (峰值振幅=1) ======================
+    % 高斯振幅分布 (无量纲坐标)
+    if mm1.p0 == 1
+        p.B0 = exp(-((p.xi.^2 + p.eta.^2) / 2));
+    elseif mm1.p0 == 2
+        p.B0 = exp(-((p.xi.^2 + p.eta.^2) / 2).^mm1.NPD);
+        IP0 = sum(sum(abs(p.B0).^2))*(p.dx*p.a)^2;
+        p.B0 = sqrt(p.W/I0/IP0) * p.B0;
+    elseif mm1.p0 == 3
+        p.B0 = -exp(-((p.xi).^2 + (p.eta).^2)/ 0.1)+exp(-(p.xi.^2 + p.eta.^2)/ 1);
+        IP0 = sum(sum(abs(p.B0).^2))*(p.dx*p.a)^2;
+        p.B0 = sqrt(p.W/I0/IP0) * p.B0;
+    end
+
+    % 透镜相位 (频率域实现，与原始代码一致)
+    xxs = @(zff) exp(1i * p.k * (p.m2.^2 + p.n2.^2) * (p.a * p.dx)^2 / (2 * zff));
+    p.B10 = p.B0 .* xxs(p.zf);
+    A0_lens = p.B10;
+
+    %% ====================== 传播初始化 ======================
+    % 自由空间传递函数 (半步长) - 使用重新索引后的频率网格
+    xs0 = @(ll, pNf) exp(1i * (2*pi/p.L).^2 * (p.m2(m1,n1).^2 + p.n2(m1,n1).^2) / (2 * pNf));
+    B12 = zeros(p.NN, p.NN);
+    for ll = 1:1  % 单波长
+        fa1 = fft2(p.B10) ./ p.NN;
+        fa1 = fa1 .* xs0(ll, p.Nf(p.dz5));
+        B12 = ifft2(fa1) .* p.NN;
+    end
+
+    % 密度场和光强历史
+    p5 = zeros(p.NN, p.NN, p.nout);
+    IIb5 = zeros(p.NN, p.NN, p.nout);
+
+    % 全步长传递函数
+    xs = @(ll) exp(1i * (2*pi/(p.L)).^2 * (p.m2(m1,n1).^2 + p.n2(m1,n1).^2) / (2 * p.Nf(p.dz5/2)));
+
+    %% ====================== 主时间循环 ======================
+    tic
+    for mm = 0:p.nt
+        t_phys = mm * p.dt;                     % 物理时间 [s]
+
+        B1 = B12;   % 每个时间步重置为半层前的场
+
+        for ki = 1:p.nout
+
+            % 1. 热晕相位屏
+            pf = -real(p5(:,:,ki)) * p.Nd;
+            A1 = B1 .* exp(1i * pf);
+
+            % 2. 自由传播一个全步长 dz5 (通过两次半步长)
+            fa1 = fft2(A1) ./ p.NN;
+            fa1 = fa1 .* xs();
+            A1 = ifft2(fa1) .* p.NN;            % 当前屏中心处的场 (z = ki*dz5)
+            B1 = ifft2(fa1 .* xs()) .* p.NN;    % 下一个半层起点场 (z = (ki+0.5)*dz5)
+
+            % 3. 计算光强 (考虑吸收)
+            I = exp(-p.Alpha1 * ki * p.dz5) * abs(A1).^2;
+            IIb5(:,:,ki) = I;
+
+            % 4. 密度场更新 (一阶迎风差分，与原始代码一致)
+            if1 = (p.jj2 - p.m0) > 1;
+            if2 = (p.jj2 - p.m0) > 0;
+            jc1 = p.jj - p.m0 - 1;
+            jc1(jc1 < 1) = 1;
+            jc2 = p.jj - p.m0;
+            jc2(jc2 < 1) = 1;
+            term1 = (1 - p.f0) * p5(p.ii, p.jj, ki);
+            term2 = p.f0 * p5(p.ii, p.jj, ki);
+            term3 = (1 - p.f0) * I(p.ii, p.jj) * p.d_Tau2 / 2;
+            term4 = p.f0 * I(p.ii, p.jj) * p.d_Tau2 / 2;
+            term5 = (2*I(p.ii, p.jj) - IIb5(p.ii, p.jj, ki)) * p.d_Tau2 / 2;
+            p5(:,:,ki) = (term1(p.ii, jc1) .* if1) + (term2(p.ii, jc2) .* if2) ...
+                - (term3(p.ii, jc1) .* if1) - (term4(p.ii, jc2) .* if2) - term5;
+
+        end
+    end
+    TP1=sum(sum(I));%模拟功率
+    %光束质量：束宽，漂移（光束重心）等
+    xshift0 =sum(sum((p.jj2 - p.NN/2 - 1).*I(p.ii, p.jj)))./TP1;%一阶矩束宽，注意积分号里面的面积可以约去
+    yshift0 =sum(sum((p.ii2 - p.NN/2 - 1).*I(p.ii, p.jj)))./TP1;%一阶矩束宽，注意积分号里面的面积可以约去
+    r0=0:p.NN*2/5;
+    PIB0=zeros(length(r0),2);
+    for l=1:length(r0)
+        PIB0(l,1)=r0(l);
+        ii5=(p.NN/2 + 1 - r0(l)):(p.NN/2 + 1 + r0(l));
+        jj5=(p.NN/2 + 1 - r0(l)):(p.NN/2 + 1 + r0(l));
+        %     [ii6 jj6]=meshgrid(ii5,jj5);
+        ii6=ii5'*ones(1,length(jj5));
+        jj6=ones(length(ii5),1)*jj5;
+        II4=I(ii5,jj5);
+        PIB0(l,2)=sum(sum(II4((ii6 - p.NN/2 - 1 - yshift0).^2 + (jj6 - p.NN/2 - 1 - xshift0).^2 <= r0(l).^2)))*100/TP1;
+    end
+    n=sum(PIB0(:,2)<86.5)+1;
+    w865_PSM = p.dx*w0*(n - 1 + (86.5 - PIB0(n - 1,2))./(PIB0(n, 2) - PIB0(n - 1, 2)));
+    P_density865_PSM(kk) = p.W*exp(-alpha_abs*z0)/pi/w865_PSM^2;
+
+    time1(kk) = toc;
+    Imax(kk) = max(max(I))*I0;
+
+    %% MIONet
+
+    NF = p.k*p.a^2/p.z0;
+    a0 = sqrt(NF*p.z0/p.k);
+    N_omega = 0;
+    n_T = -1e-6; % 折射率温度系数
+    N_A_abs = alpha_abs * p.z0;
+    if N_A_abs < 0.01
+        f_factor = 1;
+    else
+        f_factor = (2/N_A_abs^2) * (N_A_abs - 1 + exp(-N_A_abs));
+    end
+    % 聚焦修正因子 q(F)
+    xf = NF;
+    q_factor = (2*xf^2/(xf-1)) * (1 - log(xf)/(xf-1));
+    % 扫描修正因子 s(N_omega)
+    if N_omega == 0
+        s_factor = 1;
+    else
+        s_factor = (2/N_omega^2) * ((N_omega+1)*log(N_omega+1) - N_omega);
+    end
+    N0 = (-n_T * alpha_abs * p.W * p.z0^2) / (pi * p.n0 * p.p0 * p.cp * p.v * a0^3);
+    % 计算总畸变参数N (公式23)
+    N_fG = N0 * f_factor * q_factor * s_factor;
+
+    %%
+    beta = p.Alpha1 * z0;
+    % 将初始光场拆分为实部和虚部（便于保存）
+    A0_real1 = real(A0_lens);
+    A0_imag1 = imag(A0_lens);
+
+    NN2 = 256;
+    p.dx1 = 8 / NN2;      % 无量纲网格间距
+    xi1 = (-NN2/2 : NN2/2 - 1) * p.dx1;
+    eta1 = xi1;
+    [XI1, ETA1] = meshgrid(xi1, eta1);
+
+    xx_norm = (XI1 - mean_coords(1))/std_coords(1);
+    yy_norm = (ETA1 - mean_coords(2))/std_coords(2);
+    % 固定 z 和 t（假设靶面距离归一化后为 z=1，时间 t=1.5 等）
+    z = 1;   % 物理归一化后靶面 z=1
+    A0_real = A0_real1(1:4:end, 1:4:end);   % 64×64
+    A0_imag = A0_imag1(1:4:end, 1:4:end);
+    A0_img = cat(3, A0_real, A0_imag);           % 64×64×2
+    % param_norm = [N_fG, beta, z0, NF, v];
+    tic
+    param_norm = [N_fG, beta, NF];
+    param_norm = (param_norm - mean_cases)./std_cases;
+
+        tau = 1.5;                                % 物理归一化后的时间
+        % z_norm = (z - mean_coords(3)) / std_coords(3);
+        t_norm = (tau - mean_coords(3)) / std_coords(3);
+        % 构建坐标矩阵（每行一个样本）
+        Coords = [xx_norm(:), yy_norm(:), repmat(t_norm, NN2^2, 1)];
+        % 分支网络固定输入（A0 图像和参数）
+        % 参数归一化
+        % 预测批次大小（根据 GPU 显存调整，例如 256、512）
+        batch_size_pred = 4096;
+        num_points = size(Coords, 1);
+        num_batches = ceil(num_points / batch_size_pred);
+        % 预分配输出数组
+        I_pred_all = zeros(num_points, 1);
+        for batch = 1:num_batches
+            idx_start = (batch-1)*batch_size_pred + 1;
+            idx_end = min(batch*batch_size_pred, num_points);
+            batch_pts = idx_end - idx_start + 1;
+
+            % 当前批次的坐标
+            coords_batch = Coords(idx_start:idx_end, :)';   % 4 × batch_pts
+            X_t = gpuArray(dlarray(coords_batch, 'CB'));
+
+            % 分支输入：A0 图像复制到批次维度
+            X_b1 = repmat(A0_img, 1, 1, 1, batch_pts);      % 64×64×2×batch_pts
+            X_b1 = gpuArray(dlarray(X_b1, 'SSCB'));
+
+            % 分支输入2：参数复制
+            X_b2 = repmat(param_norm', 1, batch_pts);       % 2 × batch_pts
+            X_b2 = gpuArray(dlarray(X_b2, 'CB'));
+
+            % 预测（假设你的预测函数名为 mionet_predict_v2）
+            % 注意：该函数应返回 m×batch 的 dlarray，这里 m=1
+            Y_pred_norm = mionet_predict_v2(net_branch1, net_branch2, net_trunk, bias, ...
+                X_b1, X_b2, X_t, num_rank0, 1);
+            Y_pred_norm = extractdata(Y_pred_norm)';        % batch_pts × 1
+            I_pred_all(idx_start:idx_end) = Y_pred_norm;
+        end
+        % 反归一化得到光强
+        I_pred_phys = (I_pred_all * std_labels + mean_labels)';
+        I_pred_phys = 10.^(I_pred_phys);
+        I_img = reshape(I_pred_phys, [NN2, NN2]);
+        I_img = I_img*(sum(sum(abs(A0_lens).^2))*exp(-alpha_abs*p.z0)/sum(sum(I_img)));
+        TP1=sum(sum(I_img));%模拟功率
+        %光束质量：束宽，漂移（光束重心）等
+        ii = 1:NN2;
+        jj = 1:NN2;
+        ii2 = ii' * ones(1, length(jj));
+        jj2 = ones(length(ii), 1) * jj;
+
+        xshift0 =sum(sum((jj2 - NN2/2 - 1).*I_img(ii, jj)))./TP1;%一阶矩束宽，注意积分号里面的面积可以约去
+        yshift0 =sum(sum((ii2 - NN2/2 - 1).*I_img(ii, jj)))./TP1;%一阶矩束宽，注意积分号里面的面积可以约去
+
+        r0 = 0:NN2/3;
+        PIB0=zeros(length(r0),2);
+        for l=1:length(r0)
+            PIB0(l,1)=r0(l);
+            ii5=(NN2/2 + 1 - r0(l)):(NN2/2 + 1 + r0(l));
+            jj5=(NN2/2 + 1 - r0(l)):(NN2/2 + 1 + r0(l));
+            ii6=ii5'*ones(1,length(jj5));
+            jj6=ones(length(ii5),1)*jj5;
+            II4=I_img(ii5,jj5);
+            PIB0(l,2)=sum(sum(II4((ii6 - NN2/2 - 1 - yshift0).^2 + (jj6 - NN2/2 - 1 - xshift0).^2 <= r0(l).^2)))*100/TP1;
+        end
+        n=sum(PIB0(:,2)<86.5)+1;
+        w865_MIONet = p.dx1*w0*(n - 1 + (86.5 - PIB0(n - 1,2))./(PIB0(n, 2) - PIB0(n - 1, 2)));
+        P_density865_MIONet(kk) = p.W*exp(-alpha_abs*z0)/pi/w865_MIONet^2;
+        time2(kk) = toc;
+end
+
+plot(Px,P_density865_PSM,Px,P_density865_MIONet)
