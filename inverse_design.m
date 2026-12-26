@@ -15,8 +15,8 @@ alpha   = 3e-5;       % 吸收系数 [m^-1]
 lambda  = 1.064e-6;     % 波长 [m]
 
 % 从固定参数计算无量纲量（不依赖于功率的部分）
-N_F     = 2* pi * w0^2 / (lambda * z0);   % 菲涅耳数
-beta    = alpha * z0;                  % 吸收参数
+N_F     = 2* pi * w0^2 / (lambda * z0);   % 衍射参数
+NE    = alpha * z0;                  % 吸收参数
 % 其他固定大气常数（用于计算 N_D）
 n0      = 1.000313;
 Gamma   = 1.4;
@@ -61,11 +61,11 @@ A0_fixed = cat(3, real(p.B10), imag(p.B10));
 % 这里选择无量纲时间 τ = 1.2（热晕已经充分发展但尚未完全饱和）
 tau_target = 1.5;
 
-NN_line = 200;                     % 在 y 方向采样的点数
+NN_line = 200;                     % 在 x 方向（y = 0）采样的点数
 L_out = 8;                         % 横向范围（无量纲）
 dx_out = L_out / NN_line;
 
-eta_line = zeros(NN_line,1);                       % x = 0
+eta_line = zeros(NN_line,1);                       % y = 0
 xi_line = linspace(-L_out/2, L_out/2, NN_line)';
 
 % 归一化坐标（使用训练时保存的统计量）
@@ -95,7 +95,7 @@ tic
 for iter = 1:max_iters
     [loss, grad,I_peak,I_pred_phys] = dlfeval(@compute_loss, P_kW, net_branch1, net_branch2, net_trunk, bias, ...
         A0_fixed, coords, num_rank0, std_labels, mean_labels, ...
-        lambda, w0, z0, beta, alpha, n0, rho0, cp, v, ...
+        lambda, w0, z0, NE, alpha, n0, rho0, cp, v, ...
         mean_cases, std_cases,I_aim);
 
     [P_kW, avgGrad, avgSqGrad] = adamupdate(P_kW, grad, avgGrad, avgSqGrad, iter, lr);
@@ -149,7 +149,7 @@ fprintf('\nOptimal initial power: %.2f kW\n', optimal_P);
 
 function [loss,grads,I_peak,I_pred_phys] = compute_loss(P_kW, net_branch1, net_branch2, net_trunk, bias, ...
     A0_fixed, coords, num_rank0, std_labels, mean_labels, ...
-    lambda, w0, z0, beta, alpha, n0, rho0, cp, v, ...
+    lambda, w0, z0, NE, alpha, n0, rho0, cp, v, ...
     mean_cases, std_cases,I_aim)
 
 % 注意：get_params_norm 内部使用 extractdata(P) 获取数值，这是允许的，
@@ -166,10 +166,10 @@ P = P_kW*1000;
 NF = 2*pi/lambda*w0^2/z0;
 N_omega = 0;
 n_T = -1e-6; % 折射率温度系数
-if beta < 0.01
+if NE < 0.01
     f_factor = 1;
 else
-    f_factor = (2/beta^2) * (beta - 1 + exp(-beta));
+    f_factor = (2/NE^2) * (NE - 1 + exp(-NE));
 end
 % 聚焦修正因子 q(F)
 xf = NF;
@@ -184,7 +184,7 @@ N0 = (-n_T * alpha * P* z0^2) / (pi * n0 * rho0 * cp * v * w0^3);
 I0 = P / (pi * w0^2);
 % 计算总畸变参数N (公式23)
 N_D = N0 * f_factor * q_factor * s_factor;
-params_phys = [N_D; beta; NF];
+params_phys = [N_D; NE; NF];
 params_norm = (params_phys - mean_cases') ./ std_cases';
 % 前向传播（保持 dlarray）
 % 使用修正后的 forward_P 函数（内部不调用 extractdata）

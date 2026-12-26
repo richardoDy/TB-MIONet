@@ -4,6 +4,10 @@ parallel.gpu.enableCUDAForwardCompatibility(true);
 addpath('models');
 addpath('utils');
 load('TB_MIONet_weights');   % 包含 net_branch1, net_branch2, net_trunk, bias 等
+net_branch1 = dlupdate(@gpuArray, net_branch1);
+net_branch2 = dlupdate(@gpuArray, net_branch2);
+net_trunk = dlupdate(@gpuArray, net_trunk);
+bias = gpuArray(bias);
 
 % load('par_data.mat');       % 包含 mean_labels, std_labels, mean_N, std_N, mean_beta, std_beta 等
 tic
@@ -61,18 +65,18 @@ p.k = 2*pi / p.Lambda;      % 波数 [rad/m]
 % 流体力学参数
 p.cs = p.cs / p.n0;
 p.c = (p.Gamma - 1) / p.cs^2;
-p.Nf = @(dz) (p.k * p.a^2 / dz);          % 菲涅尔数
+p.Nf = @(dz) (p.k * p.a^2 / dz);          % 衍射参数
 p.d_Tau = p.dt * p.cs / p.a;              % 无量纲时间步长
 p.d_Tau2 = p.d_Tau;
 p.Nd = p.k * p.dz5 * (p.n0 - 1) * ((p.Alpha1 * (p.Gamma - 1) * p.a * p.W) / (p.p0 * p.cs^3 * pi * p.a^2));
 p.v = v;
 
-% 计算无量纲参数 N 和 beta
+% 计算无量纲参数 N 和 NE
 I0 = p.W / (pi * p.a^2);        % 峰值光强 [W/m^2]
 zR = pi * p.a^2 / Lambda;           % 瑞利长度 [m]
-N = 2 * p.k^2 * p.a^3 * (p.n0-1) * (p.Gamma-1) * p.Alpha1 * I0 / (p.p0 * p.v * p.cs^2); 
-beta = p.Alpha1 * z0; 
-fprintf('N = %.4f, beta = %.4f\n', N, beta); 
+N_local = 2 * p.k^2 * p.a^3 * (p.n0-1) * (p.Gamma-1) * p.Alpha1 * I0 / (p.p0 * p.v * p.cs^2); 
+NE = p.Alpha1 * z0; 
+fprintf('N_local = %.4f, NE = %.4f\n', N_local, NE); 
 
 % if N > 6000
 % L = 14;                 % 横向范围倍数 (无量纲，实际半宽 = L * w0)
@@ -193,7 +197,7 @@ t1(kkk) = toc;
 kkk
 end
 %%
-% 计算无量纲参数 N, beta（根据物理参数）
+% 计算无量纲参数 N, NE（根据物理参数）
 NF = p.k*p.a^2/p.z0;
 a0 = p.a;
 N_omega = 0;
@@ -218,7 +222,7 @@ N0 = (-n_T * alpha_abs * p.W * p.z0^2) / (pi * p.n0 * p.p0 * p.cp * p.v * a0^3);
 N_fG = N0 * f_factor * q_factor * s_factor; 
 
 %%
-beta = p.Alpha1 * z0;
+NE = p.Alpha1 * z0;
 % 将初始光场拆分为实部和虚部（便于保存）
 A0_real1 = real(A0_lens);
 A0_imag1 = imag(A0_lens);
@@ -231,10 +235,9 @@ A0_real = A0_real1(1:4:end, 1:4:end);   % 64×64
 A0_imag = A0_imag1(1:4:end, 1:4:end);
 A0_img = cat(3, A0_real, A0_imag);           % 64×64×2
 
-param_norm = [N_fG, beta, NF];
+param_norm = [N_fG, NE, NF];
 param_norm = (param_norm - mean_cases)./std_cases;
 
-batch_size_pred = 4096;
 for k1 = 1:151
     tic
     tau = (k1-1)*0.01;                               % 物理归一化后的时间
@@ -245,32 +248,11 @@ for k1 = 1:151
     % 分支网络固定输入（A0 图像和参数）
     % 参数归一化      
     % 预测批次大小（根据 GPU 显存调整，例如 256、512）
-    num_points = size(Coords, 1);
-    num_batches = ceil(num_points / batch_size_pred);
-    % 预分配输出数组
-    %
-    I_pred_all = zeros(num_points, 1);
-    for batch = 1:num_batches
-        idx_start = (batch-1)*batch_size_pred + 1;
-        idx_end = min(batch*batch_size_pred, num_points);
-        batch_pts = idx_end - idx_start + 1;
-        % 当前批次的坐标
-        coords_batch = Coords(idx_start:idx_end, :)';   % 4 × batch_pts
-        X_t = gpuArray(dlarray(coords_batch, 'CB'));
-        % 分支输入：A0 图像复制到批次维度
-        X_b1 = repmat(A0_img, 1, 1, 1, batch_pts);      % 64×64×2×batch_pts
-        X_b1 = gpuArray(dlarray(X_b1, 'SSCB'));
-        % 分支输入2：参数复制
-        X_b2 = repmat(param_norm', 1, batch_pts);       % 2 × batch_pts
-        X_b2 = gpuArray(dlarray(X_b2, 'CB'));
-        % 预测（假设你的预测函数名为 mionet_predict_v2）
-        % 注意：该函数应返回 m×batch 的 dlarray，这里 m=1
-        num_rank0 = 300;
-        Y_pred_norm = mionet_predict_v2(net_branch1, net_branch2, net_trunk, bias, ...
-            X_b1, X_b2, X_t, num_rank0, 1);
-        Y_pred_norm = extractdata(Y_pred_norm)';        % batch_pts × 1
-        I_pred_all(idx_start:idx_end) = Y_pred_norm;
-    end
+    % one-shot inference: branch networks computed once, trunk for all points
+    num_rank0 = 300;
+    Y_pred_norm = mionet_predict_oneshot(net_branch1, net_branch2, net_trunk, bias, ...
+        gpuArray(A0_img), gpuArray(param_norm'), gpuArray(Coords'), num_rank0, 1);
+    I_pred_all = extractdata(gather(Y_pred_norm))';
     % 反归一化得到光强   
     I_pred_phys = (I_pred_all * std_labels + mean_labels)';
     I_pred_phys = 10.^(I_pred_phys);

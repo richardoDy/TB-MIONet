@@ -31,7 +31,7 @@ num_testcase = 40;
 A0_all = zeros(64, 64, 2 , num_cases-num_testcase-1, 'single');
 N_all = zeros(num_cases-num_testcase-1, 1, 'single');
 Z_all = zeros(num_cases-num_testcase-1, 1, 'single');
-beta_all = zeros(num_cases-num_testcase-1, 1, 'single');
+NE_all = zeros(num_cases-num_testcase-1, 1, 'single');
 NF_all = zeros(num_cases-num_testcase-1, 1, 'single');
 v_all = zeros(num_cases-num_testcase-1, 1, 'single');
 
@@ -65,8 +65,8 @@ for i = 1:num_cases
         A0_all(:,:,:,i) = A0_img;
         N_all(i,1) = data.N_fG;
         Z_all(i,1) = data.params.z0;
-        % beta_all(i,1) = data.beta;
-        beta_all(i,1) = data.params.z0*data.params.alpha;
+        % NE_all(i,1) = data.beta;
+        NE_all(i,1) = data.params.z0*data.params.alpha;
         NF_all(i,1) = 2*pi/data.params.lambda * data.params.w0^2 / data.params.z0;
         v_all(i,1) = data.params.v;
         all_coords0 = [all_coords0; sub_coords];
@@ -77,8 +77,8 @@ for i = 1:num_cases
         A0_all_test(:,:,:,k1) = A0_img;
         N_test(k1,1) = data.N_fG;
         Z_test(k1,1) = data.params.z0;
-        % beta_test(k1,1) = data.beta;
-        beta_test(k1,1) = data.params.z0*data.params.alpha;
+        % NE_test(k1,1) = data.beta;
+        NE_test(k1,1) = data.params.z0*data.params.alpha;
         NF_test(k1,1) = 2*pi/data.params.lambda * data.params.w0^2 / data.params.z0;
         v_test(k1,1) = data.params.v;
         all_coords_test0 = [all_coords_test0; sub_coords];
@@ -121,8 +121,8 @@ mean_coords = mean(coords_learning);
 std_coords = std(coords_learning);
 coords_learning = (coords_learning-mean_coords)./std_coords;
 
-%3. 参数N beta
-learning_cases = [N_all, beta_all, NF_all];
+%3. 参数 N, NE
+learning_cases = [N_all, NE_all, NF_all];
 mean_cases = mean(learning_cases);
 std_cases = std(learning_cases);
 learning_cases = (learning_cases-mean_cases)./std_cases;
@@ -130,7 +130,7 @@ learning_cases = (learning_cases-mean_cases)./std_cases;
 % 测试据归一化
 labels_test = (labels_test-mean_labels)./std_labels;
 coords_test = (coords_test-mean_coords)./std_coords;
-test_cases = [N_test, beta_test, NF_test];
+test_cases = [N_test, NE_test, NF_test];
 test_cases = (test_cases-mean_cases)./std_cases;
 
 %% 三、构建MIONet网络
